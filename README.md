@@ -1,2 +1,68 @@
-# Godot-Image-Viewer
-Godot 4 editor plugin to preview images in a separate window and annotate them with a freehand brush, then overwrite the original file.
+# Image Viewer
+
+一个 Godot 4 编辑器插件：在 FileSystem 面板中双击图片即可弹出独立窗口查看，并可用自由画笔在图片上做批注，还能把批注直接覆盖保存回原图。
+
+## 功能特性
+
+- **双击看图**：在编辑器 FileSystem 面板双击图片，弹出独立窗口显示图片。
+- **等比缩放**：图片随窗口大小缩放，始终按原始宽高比居中显示（不足处留背景色）。
+- **自由批注**：窗口顶部工具栏提供自由画笔、橡皮擦、颜色、粗细、撤销 / 重做、清空等常用能力。
+- **覆盖保存**：把批注合成进图片并直接覆盖原文件，随后自动触发文件系统重新扫描 / 重新导入。
+- **仅限图片区域**：鼠标落在图片画面之外的部分不会绘制。
+
+## 支持的图片格式
+
+| 用途 | 格式 |
+| --- | --- |
+| 查看 | png、jpg、jpeg、webp、tga、bmp、dds、ktx、ktx2、exr、hdr、pfm（不含 svg） |
+| 覆盖保存 | png、jpg、jpeg、webp |
+
+其中 png / jpg / jpeg / webp / tga / bmp 会优先直接从磁盘读取原始文件，绕过导入管线（避免导入设置导致的分辨率缩减）。
+
+## 安装
+
+1. 把 `addons/image_viewer` 整个文件夹复制到你的 Godot 项目的 `addons/` 目录下。
+2. 打开「项目 → 项目设置 → 插件」，找到 **Image Viewer** 并启用。
+
+> 适用于 Godot 4.x（在 4.9-dev 上开发测试）。
+
+## 使用
+
+1. 在 FileSystem 面板中**双击**任意受支持的图片，弹出查看窗口。
+2. 窗口标题会显示文件名与图片尺寸。
+3. 顶部工具栏（从左到右）：
+
+   | 控件 | 作用 |
+   | --- | --- |
+   | **Brush** | 点击启用自由画笔，再次点击关闭 |
+   | **Eraser** | 点击启用橡皮擦，再次点击关闭 |
+   | 颜色色块 | 选择画笔颜色（支持透明度） |
+   | **Size** | 画笔 / 橡皮粗细（屏幕像素，1–64） |
+   | **Undo / Redo** | 撤销 / 重做 |
+   | **Clear** | 清空全部批注 |
+   | **Apply** | 把批注合成到原图并覆盖保存 |
+
+4. 启用 Brush 或 Eraser 后，在图片范围内按住鼠标左键拖动即可绘制 / 擦除。
+
+## 说明与限制
+
+- **覆盖保存不可撤销**：`Apply` 会直接改写原图片文件，建议先用版本控制或做好备份。保存后批注会被清空，结果成为新的底图。
+- **保存格式限制**：只有 png / jpg / jpeg / webp 可以覆盖保存（对应 `Image` 的保存方法）；其它格式打开后 `Apply` 按钮会保持禁用。
+- **橡皮擦按点擦除**：擦除会删除笔迹上的采样点，可能留下小断口。
+- **批注坐标**：批注以图片像素为单位存储，窗口缩放时批注始终贴合画面。
+- **异步保存**：合成批注时使用离屏 `SubViewport` 渲染一帧再叠加，点击 `Apply` 后会有极短的一帧延迟。
+
+## 文件结构
+
+```
+addons/image_viewer/
+├─ plugin.cfg               # 插件元信息
+├─ plugin.gd                # 编辑器插件入口：挂接 FileSystem 双击、打开窗口
+├─ image_viewer_window.gd   # 查看窗口：工具栏 + 批注（画笔 / 橡皮 / 撤销 / 覆盖保存）
+├─ README.md                # 使用说明
+└─ LICENSE.md               # MIT 许可证
+```
+
+## License
+
+本项目基于 [MIT License](LICENSE.md) 授权，版权所有 (c) 2026 snougo。
