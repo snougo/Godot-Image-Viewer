@@ -6,6 +6,84 @@ extends Window
 # 顶部提供工具栏，可用自由画笔 / 橡皮擦对图片进行批注，并覆盖保存回原图。
 
 
+# --- Inner Classes ---
+
+
+# 单条批注笔画。点坐标与宽度均以图片像素为单位。
+class AnnotationStroke:
+	var color: Color = Color.WHITE
+	var width: float = 1.0
+	var points: PackedVector2Array = PackedVector2Array()
+	
+	# 深拷贝一条笔画，用于撤销 / 重做快照。
+	func duplicate_stroke() -> AnnotationStroke:
+		var copied := AnnotationStroke.new()
+		copied.color = color
+		copied.width = width
+		copied.points = points.duplicate()
+		return copied
+
+
+# 批注叠加层：按当前显示比例把图片坐标系下的笔画绘制出来。
+class AnnotationLayer extends Control:
+	# 对应图片的像素尺寸。
+	var image_size: Vector2 = Vector2.ONE
+	# 全部笔画。
+	var strokes: Array[AnnotationStroke] = []
+	# 是否显示跟随鼠标的尺寸指示圈。
+	var cursor_visible: bool = false
+	# 指示圈圆心（控件局部坐标）。
+	var cursor_screen_pos: Vector2 = Vector2.ZERO
+	# 指示圈半径（屏幕像素）。
+	var cursor_screen_radius: float = 0.0
+	
+	# 计算图片在控件内实际显示的矩形（等比居中，与 TextureRect 的 KEEP_ASPECT_CENTERED 一致）。
+	func get_display_rect() -> Rect2:
+		if image_size.x <= 0.0 or image_size.y <= 0.0:
+			return Rect2(Vector2.ZERO, size)
+		var fit_scale := minf(size.x / image_size.x, size.y / image_size.y)
+		var display_size := image_size * fit_scale
+		var offset := (size - display_size) * 0.5
+		return Rect2(offset, display_size)
+	
+	# 控件局部坐标 → 图片像素坐标。
+	func screen_to_image(p_screen_pos: Vector2) -> Vector2:
+		if image_size.x <= 0.0:
+			return Vector2.ZERO
+		var rect := get_display_rect()
+		var display_scale := rect.size.x / image_size.x
+		if display_scale <= 0.0:
+			return Vector2.ZERO
+		return (p_screen_pos - rect.position) / display_scale
+	
+	# 图片像素坐标是否落在图片范围内。
+	func is_inside_image(p_image_pos: Vector2) -> bool:
+		return Rect2(Vector2.ZERO, image_size).has_point(p_image_pos)
+	
+	func _draw() -> void:
+		var rect := get_display_rect()
+		if rect.size.x <= 0.0:
+			return
+		var display_scale := rect.size.x / image_size.x
+		for stroke in strokes:
+			if stroke.points.is_empty():
+				continue
+			var screen_points := PackedVector2Array()
+			screen_points.resize(stroke.points.size())
+			for i in stroke.points.size():
+				screen_points[i] = rect.position + stroke.points[i] * display_scale
+			var screen_width := maxf(stroke.width * display_scale, 1.0)
+			if screen_points.size() >= 2:
+				draw_polyline(screen_points, stroke.color, screen_width, true)
+			for point in screen_points:
+				draw_circle(point, screen_width * 0.5, stroke.color)
+		
+		if cursor_visible and cursor_screen_radius > 0.0:
+			var cursor_radius := maxf(cursor_screen_radius, 1.0)
+			draw_arc(cursor_screen_pos, cursor_radius, 0.0, TAU, 48, Color(0, 0, 0, 0.55), 3.0, true)
+			draw_arc(cursor_screen_pos, cursor_radius, 0.0, TAU, 48, Color(1, 1, 1, 0.95), 1.5, true)
+
+
 # --- Constants ---
 
 # 内容区背景色（纯浅灰）。
@@ -18,6 +96,8 @@ const MINIMUM_SIZE := Vector2i(240, 180)
 const DEFAULT_BRUSH_COLOR := Color(1.0, 0.35, 0.35)
 # 默认画笔粗细（屏幕像素）。
 const DEFAULT_BRUSH_SIZE := 6.0
+# 默认橡皮擦粗细（屏幕像素）。
+const DEFAULT_ERASER_SIZE := 24.0
 # 覆盖保存 JPEG / WebP 时的质量。
 const SAVE_QUALITY := 0.92
 # 支持覆盖保存的图片扩展名（对应 Image 的 save_* 方法）。
@@ -71,6 +151,12 @@ var _current_stroke: AnnotationStroke = null
 var _gesture_before: Array[AnnotationStroke] = []
 var _gesture_changed: bool = false
 
+# 画笔与橡皮各自的粗细（屏幕像素）。
+var _brush_size_px: float = DEFAULT_BRUSH_SIZE
+var _eraser_size_px: float = DEFAULT_ERASER_SIZE
+# 正在程序化同步粗细控件时，忽略其 value_changed 回调。
+var _is_syncing_size: bool = false
+
 # 撤销 / 重做栈（每个元素都是一份批注快照）。
 var _undo_stack: Array = []
 var _redo_stack: Array = []
@@ -123,24 +209,24 @@ func _build_content(p_image: Image) -> void:
 	_root = VBoxContainer.new()
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(_root)
-
+	
 	_toolbar_panel = PanelContainer.new()
 	_root.add_child(_toolbar_panel)
 	var toolbar_box := HBoxContainer.new()
 	_toolbar_panel.add_child(toolbar_box)
-
+	
 	_content = Control.new()
 	_content.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_content.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_root.add_child(_content)
-
+	
 	_background = ColorRect.new()
 	_background.color = BACKGROUND_COLOR
 	_background.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_content.add_child(_background)
 	_background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-
+	
 	_texture_rect = TextureRect.new()
 	_texture_rect.texture = ImageTexture.create_from_image(p_image)
 	_texture_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -148,18 +234,19 @@ func _build_content(p_image: Image) -> void:
 	_texture_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_content.add_child(_texture_rect)
 	_texture_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-
+	
 	_annotation_layer = AnnotationLayer.new()
 	_annotation_layer.image_size = _image_size
 	_annotation_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_annotation_layer.gui_input.connect(_on_annotation_gui_input)
+	_annotation_layer.mouse_exited.connect(_on_annotation_mouse_exited)
 	_content.add_child(_annotation_layer)
 	_annotation_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_annotation_layer.resized.connect(_annotation_layer.queue_redraw)
-
+	
 	# 工具栏放在批注层之后构建，因为按钮状态更新依赖批注层已经存在。
 	_build_toolbar(toolbar_box)
-
+	
 	var toolbar_min := _toolbar_panel.get_combined_minimum_size()
 	min_size = Vector2i(maxi(MINIMUM_SIZE.x, int(toolbar_min.x)), MINIMUM_SIZE.y)
 
@@ -173,7 +260,7 @@ func _build_toolbar(p_box: HBoxContainer) -> void:
 	_brush_button.toggled.connect(_on_brush_button_toggled)
 	_apply_toolbar_button_style(_brush_button)
 	p_box.add_child(_brush_button)
-
+	
 	_eraser_button = Button.new()
 	_eraser_button.text = "Eraser"
 	_eraser_button.toggle_mode = true
@@ -181,60 +268,70 @@ func _build_toolbar(p_box: HBoxContainer) -> void:
 	_eraser_button.toggled.connect(_on_eraser_button_toggled)
 	_apply_toolbar_button_style(_eraser_button)
 	p_box.add_child(_eraser_button)
-
+	
 	p_box.add_child(VSeparator.new())
-
+	
 	_color_picker = ColorPickerButton.new()
 	_color_picker.color = DEFAULT_BRUSH_COLOR
 	_color_picker.edit_alpha = true
 	_color_picker.custom_minimum_size = Vector2(48, 0)
 	_color_picker.tooltip_text = "Brush color"
 	p_box.add_child(_color_picker)
-
+	
 	var size_label := Label.new()
 	size_label.text = "Size"
 	p_box.add_child(size_label)
-
+	
 	_size_spin = SpinBox.new()
 	_size_spin.min_value = 1.0
 	_size_spin.max_value = 64.0
 	_size_spin.step = 1.0
-	_size_spin.value = DEFAULT_BRUSH_SIZE
+	_size_spin.value = _brush_size_px
 	_size_spin.suffix = "px"
 	_size_spin.custom_minimum_size = Vector2(84, 0)
-	_size_spin.tooltip_text = "Brush / eraser size (screen pixels)"
+	_size_spin.tooltip_text = "Size of the active tool in screen pixels (brush and eraser keep separate sizes)"
+	_size_spin.value_changed.connect(_on_size_changed)
 	p_box.add_child(_size_spin)
-
+	
 	p_box.add_child(VSeparator.new())
-
+	
 	_undo_button = Button.new()
 	_undo_button.text = "Undo"
 	_undo_button.pressed.connect(_undo)
 	_apply_toolbar_button_style(_undo_button)
 	p_box.add_child(_undo_button)
-
+	
 	_redo_button = Button.new()
 	_redo_button.text = "Redo"
 	_redo_button.pressed.connect(_redo)
 	_apply_toolbar_button_style(_redo_button)
 	p_box.add_child(_redo_button)
-
+	
 	_clear_button = Button.new()
 	_clear_button.text = "Clear"
 	_clear_button.pressed.connect(_clear_annotations)
 	_apply_toolbar_button_style(_clear_button)
 	p_box.add_child(_clear_button)
-
+	
 	p_box.add_child(VSeparator.new())
-
+	
 	_save_button = Button.new()
 	_save_button.text = "Apply"
 	_save_button.tooltip_text = "Composite annotations onto the image and overwrite the original file"
 	_save_button.pressed.connect(_on_save_pressed)
 	_apply_toolbar_button_style(_save_button)
 	p_box.add_child(_save_button)
-
+	
 	_update_history_buttons()
+
+
+# 让根容器铺满整个窗口（窗口尺寸变化时同步刷新）。
+func _update_content_layout() -> void:
+	if _root == null:
+		return
+	
+	_root.position = Vector2.ZERO
+	_root.size = Vector2(size)
 
 
 # 给工具栏按钮套用统一的自定义样式，让「已启用 / 按下」状态更醒目。
@@ -266,14 +363,6 @@ func _make_button_stylebox(p_background: Color, p_border: Color, p_border_width:
 	return box
 
 
-# 让根容器铺满整个窗口（窗口尺寸变化时同步刷新）。
-func _update_content_layout() -> void:
-	if _root == null:
-		return
-	_root.position = Vector2.ZERO
-	_root.size = Vector2(size)
-
-
 # --- 批注绘制相关 ---
 
 # 当前图片在查看区域内的显示缩放（屏幕像素 / 图片像素）。
@@ -281,6 +370,7 @@ func _get_display_scale() -> float:
 	var rect := _annotation_layer.get_display_rect()
 	if rect.size.x <= 0.0 or _image_size.x <= 0.0:
 		return 1.0
+	
 	return rect.size.x / _image_size.x
 
 
@@ -289,6 +379,7 @@ func _snapshot_strokes() -> Array[AnnotationStroke]:
 	var snapshot: Array[AnnotationStroke] = []
 	for stroke in _annotation_layer.strokes:
 		snapshot.append(stroke.duplicate_stroke())
+	
 	return snapshot
 
 
@@ -296,38 +387,43 @@ func _snapshot_strokes() -> Array[AnnotationStroke]:
 func _begin_gesture(p_local_pos: Vector2) -> void:
 	if _is_stroking:
 		_end_gesture()
-
+	
 	_gesture_before = _snapshot_strokes()
 	_gesture_changed = false
 	_is_stroking = true
 	var image_pos := _annotation_layer.screen_to_image(p_local_pos)
-
+	
 	if _tool == Tool.BRUSH:
 		_current_stroke = AnnotationStroke.new()
 		_current_stroke.color = _color_picker.color
-		_current_stroke.width = _size_spin.value / _get_display_scale()
+		_current_stroke.width = _brush_size_px / _get_display_scale()
+		
 		if _annotation_layer.is_inside_image(image_pos):
 			_current_stroke.points.append(image_pos)
 			_gesture_changed = true
+		
 		_annotation_layer.strokes.append(_current_stroke)
 		_annotation_layer.queue_redraw()
+	
 	elif _tool == Tool.ERASER:
 		if _erase_at(image_pos):
 			_gesture_changed = true
 
 
-# 手势进行中：画笔追加点，橡皮擦除点。
+# 手势进行中：画笔追加点，橡皮擦除。
 func _continue_gesture(p_local_pos: Vector2) -> void:
 	var image_pos := _annotation_layer.screen_to_image(p_local_pos)
-
+	
 	if _tool == Tool.BRUSH:
 		if _current_stroke == null:
 			return
 		if not _annotation_layer.is_inside_image(image_pos):
 			return
+		
 		_current_stroke.points.append(image_pos)
 		_gesture_changed = true
 		_annotation_layer.queue_redraw()
+	
 	elif _tool == Tool.ERASER:
 		if _erase_at(image_pos):
 			_gesture_changed = true
@@ -337,51 +433,127 @@ func _continue_gesture(p_local_pos: Vector2) -> void:
 func _end_gesture() -> void:
 	if not _is_stroking:
 		return
+	
 	_is_stroking = false
-
+	
 	if _current_stroke != null:
 		if _current_stroke.points.is_empty():
 			_annotation_layer.strokes.erase(_current_stroke)
 		_current_stroke = null
-
+	
 	if _gesture_changed:
 		_undo_stack.append(_gesture_before)
 		_redo_stack.clear()
+	
 	_gesture_changed = false
 	_annotation_layer.queue_redraw()
 	_update_history_buttons()
 
 
-# 在指定图片像素位置做一次擦除（删除半径内的点，必要时把笔画拆成多段）。
+# 在指定图片像素位置做一次擦除（用圆形橡皮裁剪笔画，圆内的线段会被去掉）。
 func _erase_at(p_image_pos: Vector2) -> bool:
-	var radius := _size_spin.value * 0.5 / _get_display_scale()
+	var radius := _eraser_size_px * 0.5 / _get_display_scale()
 	var is_removed := false
 	var result: Array[AnnotationStroke] = []
-
+	
 	for stroke in _annotation_layer.strokes:
-		var segments: Array[PackedVector2Array] = []
-		var current := PackedVector2Array()
-		for point in stroke.points:
-			if point.distance_to(p_image_pos) <= radius:
-				is_removed = true
-				if current.size() > 0:
-					segments.append(current)
-					current = PackedVector2Array()
-			else:
-				current.append(point)
-		if current.size() > 0:
-			segments.append(current)
-		for segment in segments:
+		var erased := _erase_stroke_against_circle(stroke.points, p_image_pos, radius)
+		if not erased["removed"]:
+			result.append(stroke)
+			continue
+		
+		is_removed = true
+		
+		for polyline in erased["polylines"]:
 			var new_stroke := AnnotationStroke.new()
 			new_stroke.color = stroke.color
 			new_stroke.width = stroke.width
-			new_stroke.points = segment
+			new_stroke.points = polyline
 			result.append(new_stroke)
-
+	
 	if is_removed:
 		_annotation_layer.strokes = result
 		_annotation_layer.queue_redraw()
+	
 	return is_removed
+
+
+# 用圆形裁剪一条折线，返回圆外的保留折线（可能被拆成多段）。
+# 返回 { "polylines": Array[PackedVector2Array], "removed": bool }。
+func _erase_stroke_against_circle(p_points: PackedVector2Array, p_center: Vector2, p_radius: float) -> Dictionary:
+	var polylines: Array[PackedVector2Array] = []
+	if p_points.is_empty():
+		return {"polylines": polylines, "removed": false}
+	
+	if p_points.size() == 1:
+		if p_points[0].distance_to(p_center) <= p_radius:
+			return {"polylines": polylines, "removed": true}
+		polylines.append(p_points)
+		return {"polylines": polylines, "removed": false}
+	
+	var removed := false
+	var current := PackedVector2Array()
+	
+	for i in range(p_points.size() - 1):
+		var segment_start := p_points[i]
+		var segment_end := p_points[i + 1]
+		var params := _get_circle_segment_params(segment_start, segment_end, p_center, p_radius)
+		
+		for j in range(params.size() - 1):
+			var t_a := params[j]
+			var t_b := params[j + 1]
+			if t_b - t_a <= 0.0001:
+				continue
+			
+			var point_a := segment_start.lerp(segment_end, t_a)
+			var point_b := segment_start.lerp(segment_end, t_b)
+			var mid := segment_start.lerp(segment_end, (t_a + t_b) * 0.5)
+			
+			if mid.distance_to(p_center) > p_radius:
+				# 这一段在圆外，保留。
+				if current.size() > 0 and current[current.size() - 1].is_equal_approx(point_a):
+					current.append(point_b)
+				else:
+					if current.size() > 0:
+						polylines.append(current)
+					current = PackedVector2Array()
+					current.append(point_a)
+					current.append(point_b)
+			else:
+				removed = true
+				if current.size() > 0:
+					polylines.append(current)
+					current = PackedVector2Array()
+	
+	if current.size() > 0:
+		polylines.append(current)
+	
+	return {"polylines": polylines, "removed": removed}
+
+
+# 求线段与圆的交点参数 t（0~1），返回值按升序排列并包含 0 与 1。
+func _get_circle_segment_params(p_a: Vector2, p_b: Vector2, p_center: Vector2, p_radius: float) -> Array[float]:
+	var params: Array[float] = [0.0, 1.0]
+	var direction := p_b - p_a
+	
+	var a_coef := direction.dot(direction)
+	if a_coef > 0.0:
+		var to_center := p_a - p_center
+		var b_coef := 2.0 * direction.dot(to_center)
+		var c_coef := to_center.dot(to_center) - p_radius * p_radius
+		
+		var discriminant := b_coef * b_coef - 4.0 * a_coef * c_coef
+		if discriminant >= 0.0:
+			var sqrt_disc := sqrt(discriminant)
+			var t1 := (-b_coef - sqrt_disc) / (2.0 * a_coef)
+			var t2 := (-b_coef + sqrt_disc) / (2.0 * a_coef)
+			if t1 > 0.0 and t1 < 1.0:
+				params.append(t1)
+			if t2 > 0.0 and t2 < 1.0:
+				params.append(t2)
+	
+	params.sort()
+	return params
 
 
 # --- 撤销 / 重做 / 清空 ---
@@ -389,6 +561,7 @@ func _erase_at(p_image_pos: Vector2) -> bool:
 func _undo() -> void:
 	if _undo_stack.is_empty():
 		return
+	
 	_end_gesture()
 	_redo_stack.append(_snapshot_strokes())
 	_annotation_layer.strokes = _undo_stack.pop_back()
@@ -399,6 +572,7 @@ func _undo() -> void:
 func _redo() -> void:
 	if _redo_stack.is_empty():
 		return
+	
 	_end_gesture()
 	_undo_stack.append(_snapshot_strokes())
 	_annotation_layer.strokes = _redo_stack.pop_back()
@@ -409,6 +583,7 @@ func _redo() -> void:
 func _clear_annotations() -> void:
 	if _annotation_layer.strokes.is_empty():
 		return
+	
 	_undo_stack.append(_snapshot_strokes())
 	_redo_stack.clear()
 	_annotation_layer.strokes.clear()
@@ -420,22 +595,74 @@ func _clear_annotations() -> void:
 func _update_history_buttons() -> void:
 	if _save_button == null:
 		return
+	
 	_undo_button.disabled = _undo_stack.is_empty()
 	_redo_button.disabled = _redo_stack.is_empty()
 	_clear_button.disabled = _annotation_layer.strokes.is_empty()
+	
 	var can_save := _is_savable_extension() and not _annotation_layer.strokes.is_empty()
+	
 	_save_button.disabled = _is_saving or not can_save
 
+
+# --- 工具与尺寸 ---
 
 # 切换当前批注工具，并控制批注层是否接管鼠标。
 func _set_tool(p_tool: int) -> void:
 	_tool = p_tool
+	
 	if _annotation_layer == null:
 		return
+	
 	if _tool == Tool.NONE:
 		_annotation_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	else:
 		_annotation_layer.mouse_filter = Control.MOUSE_FILTER_STOP
+	
+	_sync_size_spin_to_tool()
+
+
+# 让工具栏的粗细控件显示「当前工具」对应的尺寸。
+func _sync_size_spin_to_tool() -> void:
+	if _size_spin == null:
+		return
+	
+	_is_syncing_size = true
+	
+	if _tool == Tool.ERASER:
+		_size_spin.value = _eraser_size_px
+	else:
+		_size_spin.value = _brush_size_px
+	
+	_is_syncing_size = false
+	_update_cursor_indicator()
+
+
+# 粗细控件变化时，写回当前工具对应的尺寸。
+func _on_size_changed(p_value: float) -> void:
+	if _is_syncing_size:
+		return
+	
+	if _tool == Tool.ERASER:
+		_eraser_size_px = p_value
+	else:
+		_brush_size_px = p_value
+	
+	_update_cursor_indicator()
+
+
+# 刷新跟随鼠标的画笔 / 橡皮尺寸指示圈。
+func _update_cursor_indicator() -> void:
+	if _annotation_layer == null:
+		return
+	
+	if _tool == Tool.NONE:
+		_annotation_layer.cursor_visible = false
+	else:
+		var active_size := _eraser_size_px if _tool == Tool.ERASER else _brush_size_px
+		_annotation_layer.cursor_screen_radius = active_size * 0.5
+	
+	_annotation_layer.queue_redraw()
 
 
 # --- 覆盖保存 ---
@@ -451,19 +678,19 @@ func _save_annotations() -> void:
 	if baked == null:
 		push_warning("Image Viewer: 批注合成失败。")
 		return
-
+	
 	var err := _write_image(baked)
 	if err != OK:
 		push_warning("Image Viewer: 保存图片失败（错误码 %d）。" % err)
 		return
-
+	
 	_image = baked
 	_texture_rect.texture = ImageTexture.create_from_image(baked)
 	_annotation_layer.strokes.clear()
 	_undo_stack.clear()
 	_redo_stack.clear()
 	_annotation_layer.queue_redraw()
-
+	
 	if Engine.is_editor_hint():
 		var filesystem := EditorInterface.get_resource_filesystem()
 		if filesystem != null:
@@ -474,7 +701,7 @@ func _save_annotations() -> void:
 func _bake_annotations(p_image: Image) -> Image:
 	var result := p_image.duplicate() as Image
 	result.convert(Image.FORMAT_RGBA8)
-
+	
 	var image_size := p_image.get_size()
 	var viewport := SubViewport.new()
 	viewport.size = image_size
@@ -482,7 +709,7 @@ func _bake_annotations(p_image: Image) -> Image:
 	viewport.disable_3d = true
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	add_child(viewport)
-
+	
 	var layer := AnnotationLayer.new()
 	layer.image_size = Vector2(image_size)
 	layer.size = Vector2(image_size)
@@ -490,16 +717,16 @@ func _bake_annotations(p_image: Image) -> Image:
 	layer.strokes = _snapshot_strokes()
 	viewport.add_child(layer)
 	layer.queue_redraw()
-
+	
 	await get_tree().process_frame
 	await RenderingServer.frame_post_draw
-
+	
 	var overlay := viewport.get_texture().get_image()
 	viewport.queue_free()
-
+	
 	if overlay == null or overlay.is_empty():
 		return null
-
+	
 	overlay.convert(Image.FORMAT_RGBA8)
 	result.blend_rect(overlay, Rect2i(Vector2i.ZERO, image_size), Vector2i.ZERO)
 	return result
@@ -509,6 +736,7 @@ func _bake_annotations(p_image: Image) -> Image:
 func _write_image(p_image: Image) -> Error:
 	var absolute_path := ProjectSettings.globalize_path(_file_path)
 	var extension := _file_path.get_extension().to_lower()
+	
 	match extension:
 		"png":
 			return p_image.save_png(absolute_path)
@@ -518,6 +746,7 @@ func _write_image(p_image: Image) -> Error:
 			return rgb_image.save_jpg(absolute_path, SAVE_QUALITY)
 		"webp":
 			return p_image.save_webp(absolute_path, false, SAVE_QUALITY)
+	
 	return ERR_UNAVAILABLE
 
 
@@ -534,7 +763,7 @@ func _refresh_after_show(p_target_size: Vector2i) -> void:
 	size = p_target_size
 	_update_content_layout()
 	_is_refreshing_after_show = false
-
+	
 	# 协程期间收到关闭请求时，此处才安全释放：
 	# 若在协程挂起期间销毁实例，恢复时会访问已释放的对象并报错。
 	if _is_closing:
@@ -562,11 +791,11 @@ func _get_reference_window() -> Window:
 	var parent := get_parent()
 	if parent == null:
 		return null
-
+	
 	var parent_window := parent.get_window()
 	if parent_window == null or parent_window == self:
 		return null
-
+	
 	return parent_window
 
 
@@ -575,7 +804,7 @@ func _center_on(p_reference_window: Window) -> void:
 	if p_reference_window == null:
 		move_to_center()
 		return
-
+	
 	position = p_reference_window.position + (p_reference_window.size - size) / 2
 
 
@@ -587,7 +816,7 @@ func _on_close_requested() -> void:
 	hide()
 	if _is_refreshing_after_show:
 		return
-
+	
 	queue_free()
 
 
@@ -612,18 +841,32 @@ func _on_eraser_button_toggled(p_pressed: bool) -> void:
 func _on_annotation_gui_input(p_event: InputEvent) -> void:
 	if _tool == Tool.NONE:
 		return
-
+	
 	if p_event is InputEventMouseButton:
 		var mouse_button := p_event as InputEventMouseButton
 		if mouse_button.button_index != MOUSE_BUTTON_LEFT:
 			return
+		
 		if mouse_button.pressed:
 			_begin_gesture(mouse_button.position)
 		else:
 			_end_gesture()
-	elif p_event is InputEventMouseMotion and _is_stroking:
+	elif p_event is InputEventMouseMotion:
 		var motion := p_event as InputEventMouseMotion
-		_continue_gesture(motion.position)
+		_annotation_layer.cursor_screen_pos = motion.position
+		_annotation_layer.cursor_visible = true
+		
+		if _is_stroking:
+			_continue_gesture(motion.position)
+		_update_cursor_indicator()
+
+
+func _on_annotation_mouse_exited() -> void:
+	if _annotation_layer == null:
+		return
+	
+	_annotation_layer.cursor_visible = false
+	_annotation_layer.queue_redraw()
 
 
 func _on_save_pressed() -> void:
@@ -634,76 +877,9 @@ func _on_save_pressed() -> void:
 	if not _is_savable_extension():
 		push_warning("Image Viewer: 当前格式（.%s）不支持覆盖保存，仅支持 png / jpg / webp。" % _file_path.get_extension())
 		return
-
+	
 	_is_saving = true
 	_update_history_buttons()
 	await _save_annotations()
 	_is_saving = false
 	_update_history_buttons()
-
-
-# --- Inner Classes ---
-
-
-## 单条批注笔画。点坐标与宽度均以图片像素为单位。
-class AnnotationStroke:
-	var color: Color = Color.WHITE
-	var width: float = 1.0
-	var points: PackedVector2Array = PackedVector2Array()
-
-	# 深拷贝一条笔画，用于撤销 / 重做快照。
-	func duplicate_stroke() -> AnnotationStroke:
-		var copied := AnnotationStroke.new()
-		copied.color = color
-		copied.width = width
-		copied.points = points.duplicate()
-		return copied
-
-
-## 批注叠加层：按当前显示比例把图片坐标系下的笔画绘制出来。
-class AnnotationLayer extends Control:
-	## 对应图片的像素尺寸。
-	var image_size: Vector2 = Vector2.ONE
-	## 全部笔画。
-	var strokes: Array[AnnotationStroke] = []
-
-	# 计算图片在控件内实际显示的矩形（等比居中，与 TextureRect 的 KEEP_ASPECT_CENTERED 一致）。
-	func get_display_rect() -> Rect2:
-		if image_size.x <= 0.0 or image_size.y <= 0.0:
-			return Rect2(Vector2.ZERO, size)
-		var fit_scale := minf(size.x / image_size.x, size.y / image_size.y)
-		var display_size := image_size * fit_scale
-		var offset := (size - display_size) * 0.5
-		return Rect2(offset, display_size)
-
-	# 控件局部坐标 → 图片像素坐标。
-	func screen_to_image(p_screen_pos: Vector2) -> Vector2:
-		if image_size.x <= 0.0:
-			return Vector2.ZERO
-		var rect := get_display_rect()
-		var display_scale := rect.size.x / image_size.x
-		if display_scale <= 0.0:
-			return Vector2.ZERO
-		return (p_screen_pos - rect.position) / display_scale
-
-	# 图片像素坐标是否落在图片范围内。
-	func is_inside_image(p_image_pos: Vector2) -> bool:
-		return Rect2(Vector2.ZERO, image_size).has_point(p_image_pos)
-
-	func _draw() -> void:
-		var rect := get_display_rect()
-		if rect.size.x <= 0.0:
-			return
-		var display_scale := rect.size.x / image_size.x
-		for stroke in strokes:
-			if stroke.points.is_empty():
-				continue
-			var screen_points := PackedVector2Array()
-			screen_points.resize(stroke.points.size())
-			for i in stroke.points.size():
-				screen_points[i] = rect.position + stroke.points[i] * display_scale
-			var screen_width := maxf(stroke.width * display_scale, 1.0)
-			if screen_points.size() >= 2:
-				draw_polyline(screen_points, stroke.color, screen_width, true)
-			for point in screen_points:
-				draw_circle(point, screen_width * 0.5, stroke.color)
